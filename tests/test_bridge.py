@@ -21,7 +21,16 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from bridge import (
+    _build_memvid_requests,
     _content_hash,
+    _embedding_config,
+    _embedding_endpoint_from_base_url,
+    _embedding_model,
+    _embedding_provider,
+    _openai_compatible_request_options,
+    _put_memvid_frame,
+    _put_memvid_frames_batch,
+    _should_use_openai_compatible,
     _sanitize_memvid_query,
     _title_from_slug,
     chunk_body,
@@ -281,7 +290,109 @@ class TestSanitizeMemvidQuery:
 
 
 # ---------------------------------------------------------------------------
-# Category 5: Content hash
+# Category 5: Memvid frame writes
+# ---------------------------------------------------------------------------
+
+class TestMemvidFrameWrite:
+    def test_embedding_endpoint_from_base_url(self):
+        assert (
+            _embedding_endpoint_from_base_url("http://gateway.test/v1")
+            == "http://gateway.test/v1/embeddings"
+        )
+        assert (
+            _embedding_endpoint_from_base_url("http://gateway.test")
+            == "http://gateway.test/v1/embeddings"
+        )
+
+    def test_qwen_provider_uses_gateway_model(self, monkeypatch):
+        monkeypatch.setenv("KNOWLEDGE_ENGINE_EMBEDDING_PROVIDER", "qwen")
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://gateway.test/v1")
+
+        assert _embedding_provider() == "qwen"
+        assert _should_use_openai_compatible("qwen") is True
+        config = _embedding_config("qwen")
+        assert config["endpoint"] == "http://gateway.test/v1/embeddings"
+        assert config["model"] == "openrouter/qwen/qwen3-embedding-8b"
+
+    def test_pplx_provider_uses_gateway_model(self, monkeypatch):
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "pplx-embed")
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://gateway.test")
+
+        assert _embedding_provider() == "pplx-embed"
+        assert _embedding_config("pplx-embed")["model"] == "openrouter/perplexity/pplx-embed-v1-4b"
+
+    def test_native_provider_preferred_when_credentials_exist(self, monkeypatch):
+        monkeypatch.setenv("KNOWLEDGE_ENGINE_EMBEDDING_PROVIDER", "cohere")
+        monkeypatch.setenv("COHERE_API_KEY", "test-key")
+        monkeypatch.setenv("OPENAI_API_KEY", "gateway-key")
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://gateway.test/v1")
+
+        assert _should_use_openai_compatible("cohere") is False
+        assert _embedding_model("cohere", openai_compatible=False) == "embed-english-v3.0"
+
+    def test_nvidia_gateway_request_options_include_input_type(self):
+        assert _openai_compatible_request_options("nvidia", "document")["input_type"] == "passage"
+        assert _openai_compatible_request_options("nvidia", "query")["input_type"] == "query"
+
+    def test_retries_without_embedding_on_embedding_failure(self):
+        class FakeArchive:
+            def __init__(self):
+                self.calls = []
+
+            def put(self, **kwargs):
+                self.calls.append(kwargs)
+                if len(self.calls) == 1:
+                    raise RuntimeError("Embedding failed: no credentials")
+
+        archive = FakeArchive()
+        _put_memvid_frame(
+            archive,
+            text="RetailCorp budget timeline",
+            title="Test",
+            metadata={"wiki_path": "wiki/test.md"},
+            tags=["demo"],
+        )
+
+        assert len(archive.calls) == 2
+        assert "enable_embedding" not in archive.calls[0]
+        assert archive.calls[1]["enable_embedding"] is False
+
+    def test_batch_write_supplies_embeddings_to_memvid(self):
+        class FakeArchive:
+            def __init__(self):
+                self.calls = []
+
+            def put_many(self, requests, **kwargs):
+                self.calls.append((requests, kwargs))
+
+        requests = _build_memvid_requests(
+            ["RetailCorp budget timeline"],
+            title="Test",
+            rel_path="wiki/test.md",
+            client="demo",
+            confidence="high",
+            sources=["source.md"],
+            tags=["demo"],
+        )
+        embeddings = [[0.1, 0.2, 0.3]]
+        archive = FakeArchive()
+
+        _put_memvid_frames_batch(
+            archive,
+            requests,
+            embeddings=embeddings,
+            identity={"provider": "test", "model": "demo"},
+        )
+
+        assert archive.calls[0][0] == requests
+        assert archive.calls[0][1]["embeddings"] == embeddings
+        assert archive.calls[0][1]["embedding_identity"]["model"] == "demo"
+
+
+# ---------------------------------------------------------------------------
+# Category 6: Content hash
 # ---------------------------------------------------------------------------
 
 class TestContentHash:
@@ -554,7 +665,7 @@ class TestIngestIntegration:
         """Second ingest of same file should print a warning and exit 0."""
         # Ensure the file was previously ingested
         wiki_page = os.path.join(
-            _KE_BASE, 'wiki', _TEST_CLIENT, 'ke-pytest-source.md'
+            _KE_BASE, 'wiki', _TEST_CLIENT, f'{_TEST_SOURCE_SLUG}.md'
         )
         if not os.path.exists(wiki_page):
             _run_bridge('ingest', _TEST_FILE, _TEST_CLIENT)
@@ -576,7 +687,7 @@ class TestIngestIntegration:
         assert os.path.exists(log_file)
         with open(log_file, 'r') as f:
             log_content = f.read()
-        assert 'ke-pytest-source.md' in log_content
+        assert f'{_TEST_SOURCE_SLUG}.md' in log_content
 
     def test_ingest_updates_index(self):
         """index.md should exist after ingest (bridge maintains it)."""

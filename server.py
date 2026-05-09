@@ -16,10 +16,11 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 
 # Ensure the knowledge-engine directory is on the path
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, BASE_DIR)
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, APP_DIR)
 
 from bridge_config import (
+    BASE_DIR,
     WIKI_DIR,
     SCHEMA_DIR,
     LOG_FILE,
@@ -41,8 +42,9 @@ except Exception as e:
     BRIDGE_ERROR = str(e)
 
 
-UI_FILE = os.path.join(BASE_DIR, 'ui.html')
-PORT = 3141
+UI_FILE = os.path.join(APP_DIR, 'ui.html')
+HOST = os.environ.get('KNOWLEDGE_ENGINE_HOST', 'localhost')
+PORT = int(os.environ.get('KNOWLEDGE_ENGINE_PORT', '3141'))
 
 
 def _json_response(data):
@@ -335,7 +337,7 @@ class KnowledgeEngineHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = HTTPServer(('localhost', PORT), KnowledgeEngineHandler)
+    server = HTTPServer((HOST, PORT), KnowledgeEngineHandler)
     print(f'Knowledge Engine UI running at http://localhost:{PORT}')
     print('Press Ctrl+C to stop')
     if not BRIDGE_OK:

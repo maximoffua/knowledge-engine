@@ -1,6 +1,7 @@
 import os
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.abspath(os.environ.get('KNOWLEDGE_ENGINE_HOME', APP_DIR))
 WIKI_DIR = os.path.join(BASE_DIR, 'wiki')
 SOURCES_DIR = os.path.join(BASE_DIR, 'sources')
 SCHEMA_DIR = os.path.join(BASE_DIR, 'schema')

@@ -27,6 +27,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+import urllib.error
+import urllib.request
 
 # Cross-platform file locking
 try:
@@ -71,6 +73,409 @@ try:
 except ImportError:
     MEMVID_AVAILABLE = False
     mv = None
+
+
+_EMBEDDING_FALLBACK_WARNED = False
+_CUSTOM_EMBEDDING_FALLBACK_WARNED = False
+_EMBEDDER_CACHE: dict[tuple[str, str], object] = {}
+
+_EMBEDDING_PROVIDER_ALIASES = {
+    'hf': 'huggingface',
+    'local': 'huggingface',
+    'google': 'gemini',
+    'perplexity': 'pplx-embed',
+    'pplx': 'pplx-embed',
+    'pplx_embed': 'pplx-embed',
+}
+
+_OPENAI_COMPATIBLE_DEFAULT_MODELS = {
+    'openai': 'text-embedding-3-small',
+    'qwen': 'openrouter/qwen/qwen3-embedding-8b',
+    'pplx-embed': 'openrouter/perplexity/pplx-embed-v1-4b',
+    'nvidia': 'nvidia/nv-embedqa-e5-v5',
+    'voyage': 'voyage-ai/voyage-3.5',
+    'cohere': 'cohere/embed-english-v3.0',
+    'gemini': 'google/text-embedding-004',
+    'mistral': 'mistral/mistral-embed',
+}
+
+_NATIVE_DEFAULT_MODELS = {
+    'openai': 'text-embedding-3-small',
+    'cohere': 'embed-english-v3.0',
+    'voyage': 'voyage-3',
+    'nvidia': 'nvidia/nv-embed-v1',
+    'gemini': 'text-embedding-004',
+    'mistral': 'mistral-embed',
+    'huggingface': 'all-MiniLM-L6-v2',
+}
+
+_NATIVE_PROVIDER_KEY_ENVS = {
+    'openai': ('OPENAI_API_KEY',),
+    'cohere': ('COHERE_API_KEY',),
+    'voyage': ('VOYAGE_API_KEY',),
+    'nvidia': ('NVIDIA_API_KEY',),
+    'gemini': ('GOOGLE_API_KEY', 'GEMINI_API_KEY'),
+    'mistral': ('MISTRAL_API_KEY',),
+    'huggingface': (),
+}
+
+
+def _is_memvid_embedding_failure(exc: Exception) -> bool:
+    """Return True when Memvid failed specifically while generating embeddings."""
+    exc_name = type(exc).__name__.lower()
+    return 'embedding' in exc_name or 'embedding failed' in str(exc).lower()
+
+
+def _put_memvid_frame(archive, *, text: str, title: str, metadata: dict, tags: list[str]) -> None:
+    """Write a Memvid frame, retrying without embeddings if provider credentials fail."""
+    global _EMBEDDING_FALLBACK_WARNED
+    try:
+        archive.put(
+            text=text,
+            title=title,
+            metadata=metadata,
+            tags=tags,
+        )
+    except Exception as exc:
+        if not _is_memvid_embedding_failure(exc):
+            raise
+        if not _EMBEDDING_FALLBACK_WARNED:
+            print(
+                '[bridge] Memvid embedding failed; storing frames without embeddings. '
+                'Set a valid OPENAI_API_KEY for semantic vector search.',
+                file=sys.stderr,
+            )
+            _EMBEDDING_FALLBACK_WARNED = True
+        archive.put(
+            text=text,
+            title=title,
+            metadata=metadata,
+            tags=tags,
+            enable_embedding=False,
+        )
+
+
+def _embedding_endpoint_from_base_url(base_url: str) -> str:
+    """Return an OpenAI-compatible embeddings endpoint for a configured base URL."""
+    normalized = base_url.rstrip('/')
+    if normalized.endswith('/embeddings'):
+        return normalized
+    if normalized.endswith('/v1'):
+        return f'{normalized}/embeddings'
+    return f'{normalized}/v1/embeddings'
+
+
+def _normalize_embedding_provider(provider: str) -> str:
+    """Normalize provider names accepted from env vars."""
+    normalized = provider.strip().lower().replace('_', '-')
+    return _EMBEDDING_PROVIDER_ALIASES.get(normalized, normalized)
+
+
+def _env_first(*names: str) -> str:
+    """Return the first non-empty environment variable value for names."""
+    for name in names:
+        value = os.environ.get(name, '').strip()
+        if value:
+            return value
+    return ''
+
+
+def _embedding_provider() -> Optional[str]:
+    """Return the configured embedding provider, if embeddings are configured."""
+    explicit = _env_first(
+        'KNOWLEDGE_ENGINE_EMBEDDING_PROVIDER',
+        'MEMVID_EMBEDDING_PROVIDER',
+        'EMBEDDING_PROVIDER',
+    )
+    if explicit:
+        return _normalize_embedding_provider(explicit)
+    if _env_first('OPENAI_API_KEY') and (
+        _env_first('OPENAI_BASE_URL') or _env_first('OPENAI_EMBEDDING_MODEL')
+    ):
+        return 'openai'
+    for provider, key_envs in _NATIVE_PROVIDER_KEY_ENVS.items():
+        if provider == 'huggingface':
+            continue
+        if _env_first(*key_envs):
+            return provider
+    if _env_first('HUGGINGFACE_EMBEDDING_MODEL', 'HF_EMBEDDING_MODEL'):
+        return 'huggingface'
+    return None
+
+
+def _provider_env_prefix(provider: str) -> str:
+    return provider.upper().replace('-', '_')
+
+
+def _embedding_model(provider: str, *, openai_compatible: bool) -> str:
+    """Return the configured model for a provider."""
+    prefix = _provider_env_prefix(provider)
+    env_names = [
+        f'{prefix}_EMBEDDING_MODEL',
+        'KNOWLEDGE_ENGINE_EMBEDDING_MODEL',
+        'MEMVID_EMBEDDING_MODEL',
+        'EMBEDDING_MODEL',
+    ]
+    if provider == 'openai':
+        env_names.append('OPENAI_EMBEDDING_MODEL')
+    model = _env_first(*env_names)
+    if model:
+        return model
+    if openai_compatible:
+        return _OPENAI_COMPATIBLE_DEFAULT_MODELS.get(provider, provider)
+    return _NATIVE_DEFAULT_MODELS.get(provider, provider)
+
+
+def _native_provider_has_credentials(provider: str) -> bool:
+    key_envs = _NATIVE_PROVIDER_KEY_ENVS.get(provider, ())
+    return provider == 'huggingface' or bool(_env_first(*key_envs))
+
+
+def _should_use_openai_compatible(provider: str) -> bool:
+    """Return True when provider should be routed through /v1/embeddings."""
+    if provider in ('qwen', 'pplx-embed'):
+        return True
+    if _env_first('KNOWLEDGE_ENGINE_EMBEDDING_OPENAI_COMPATIBLE') in ('1', 'true', 'yes'):
+        return True
+    return not _native_provider_has_credentials(provider) and bool(
+        _env_first('OPENAI_API_KEY') and _env_first('OPENAI_BASE_URL')
+    )
+
+
+def _embedding_config(provider: Optional[str] = None) -> Optional[dict]:
+    """Read OpenAI-compatible embedding settings from the environment."""
+    provider = provider or _embedding_provider() or 'openai'
+    provider = _normalize_embedding_provider(provider)
+    prefix = _provider_env_prefix(provider)
+
+    api_key = _env_first(f'{prefix}_API_KEY', 'OPENAI_API_KEY')
+    base_url = _env_first(f'{prefix}_BASE_URL', 'OPENAI_BASE_URL')
+    model = _embedding_model(provider, openai_compatible=True)
+    if not api_key or not (base_url or model):
+        return None
+
+    dimension_envs = [
+        f'{prefix}_EMBEDDING_DIMENSIONS',
+        'KNOWLEDGE_ENGINE_EMBEDDING_DIMENSIONS',
+        'MEMVID_EMBEDDING_DIMENSIONS',
+        'EMBEDDING_DIMENSIONS',
+    ]
+    if provider == 'openai':
+        dimension_envs.append('OPENAI_EMBEDDING_DIMENSIONS')
+    dimensions_raw = _env_first(*dimension_envs)
+    dimensions = None
+    if dimensions_raw:
+        try:
+            dimensions = int(dimensions_raw)
+        except ValueError:
+            print(
+                f'[bridge] Ignoring invalid OPENAI_EMBEDDING_DIMENSIONS={dimensions_raw!r}',
+                file=sys.stderr,
+            )
+
+    return {
+        'provider': provider,
+        'api_key': api_key,
+        'endpoint': _embedding_endpoint_from_base_url(base_url or 'https://api.openai.com/v1'),
+        'model': model,
+        'dimensions': dimensions,
+    }
+
+
+def _openai_compatible_request_options(provider: str, purpose: str) -> dict:
+    """Return provider-specific OpenAI-compatible embedding request options."""
+    prefix = _provider_env_prefix(provider)
+    options = {}
+    input_type = _env_first(
+        f'{prefix}_{purpose.upper()}_INPUT_TYPE',
+        f'{prefix}_EMBEDDING_INPUT_TYPE',
+        'EMBEDDING_INPUT_TYPE',
+    )
+    if not input_type:
+        if provider == 'nvidia':
+            input_type = 'query' if purpose == 'query' else 'passage'
+        elif provider == 'cohere':
+            input_type = 'search_query' if purpose == 'query' else 'search_document'
+    if input_type:
+        options['input_type'] = input_type
+
+    for env_name, option_name in (
+        (f'{prefix}_EMBEDDING_ENCODING_FORMAT', 'encoding_format'),
+        (f'{prefix}_EMBEDDING_TRUNCATE', 'truncate'),
+    ):
+        value = _env_first(env_name)
+        if value:
+            options[option_name] = value
+    return options
+
+
+def _fetch_openai_compatible_embeddings(
+    texts: list[str],
+    provider: Optional[str] = None,
+    *,
+    purpose: str = 'document',
+) -> tuple[list[list[float]], dict]:
+    """Fetch embeddings from an OpenAI-compatible /v1/embeddings endpoint."""
+    config = _embedding_config(provider)
+    if not config:
+        raise RuntimeError(
+            'OPENAI_API_KEY plus OPENAI_BASE_URL or OPENAI_EMBEDDING_MODEL is required'
+        )
+
+    payload = {
+        'model': config['model'],
+        'input': texts,
+    }
+    if config['dimensions'] is not None:
+        payload['dimensions'] = config['dimensions']
+    payload.update(_openai_compatible_request_options(config['provider'], purpose))
+
+    request = urllib.request.Request(
+        config['endpoint'],
+        data=json.dumps(payload).encode('utf-8'),
+        headers={
+            'Authorization': f"Bearer {config['api_key']}",
+            'Content-Type': 'application/json',
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            raw = response.read().decode('utf-8')
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode('utf-8', errors='replace')
+        raise RuntimeError(f'embedding endpoint returned HTTP {exc.code}: {body[:300]}') from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f'embedding endpoint unavailable: {exc.reason}') from exc
+
+    data = json.loads(raw)
+    items = sorted(data.get('data', []), key=lambda item: item.get('index', 0))
+    embeddings = [item['embedding'] for item in items]
+    if len(embeddings) != len(texts):
+        raise RuntimeError(
+            f'embedding endpoint returned {len(embeddings)} vectors for {len(texts)} texts'
+        )
+    identity = {
+        'provider': config['provider'],
+        'model': data.get('model') or config['model'],
+        'endpoint': config['endpoint'],
+    }
+    return embeddings, identity
+
+
+def _create_native_embedder(provider: str):
+    """Create a Memvid SDK embedding provider for native provider integrations."""
+    if not MEMVID_AVAILABLE:
+        raise RuntimeError('memvid_sdk is not available')
+    from memvid_sdk.embeddings import get_embedder
+
+    model = _embedding_model(provider, openai_compatible=False)
+    cache_key = (provider, model)
+    if cache_key not in _EMBEDDER_CACHE:
+        kwargs = {}
+        if provider == 'nvidia':
+            base_url = _env_first('NVIDIA_BASE_URL')
+            if base_url:
+                kwargs['base_url'] = base_url
+        if provider == 'huggingface':
+            device = _env_first('HUGGINGFACE_DEVICE', 'HF_DEVICE')
+            if device:
+                kwargs['device'] = device
+        _EMBEDDER_CACHE[cache_key] = get_embedder(provider, model=model, **kwargs)
+    return _EMBEDDER_CACHE[cache_key]
+
+
+def _fetch_embeddings(texts: list[str]) -> tuple[list[list[float]], dict]:
+    """Fetch document embeddings using the configured provider."""
+    provider = _embedding_provider()
+    if not provider:
+        raise RuntimeError('no embedding provider configured')
+    if _should_use_openai_compatible(provider):
+        return _fetch_openai_compatible_embeddings(texts, provider, purpose='document')
+
+    embedder = _create_native_embedder(provider)
+    embeddings = embedder.embed_documents(texts)
+    identity = {
+        'provider': provider,
+        'model': getattr(embedder, 'model_name', _embedding_model(provider, openai_compatible=False)),
+        'dimension': getattr(embedder, 'dimension', None),
+    }
+    return embeddings, identity
+
+
+def _fetch_query_embedding(text: str) -> tuple[list[float], dict]:
+    """Fetch a query embedding using the configured provider."""
+    provider = _embedding_provider()
+    if not provider:
+        raise RuntimeError('no embedding provider configured')
+    if _should_use_openai_compatible(provider):
+        embeddings, identity = _fetch_openai_compatible_embeddings([text], provider, purpose='query')
+        return embeddings[0], identity
+
+    embedder = _create_native_embedder(provider)
+    embedding = embedder.embed_query(text)
+    identity = {
+        'provider': provider,
+        'model': getattr(embedder, 'model_name', _embedding_model(provider, openai_compatible=False)),
+        'dimension': getattr(embedder, 'dimension', None),
+    }
+    return embedding, identity
+
+
+def _build_memvid_requests(
+    chunks: list[str],
+    *,
+    title: str,
+    rel_path: str,
+    client: str,
+    confidence: str,
+    sources,
+    tags: list[str],
+) -> list[dict]:
+    """Build Memvid batch-ingest request dictionaries for page chunks."""
+    requests = []
+    for i, chunk in enumerate(chunks):
+        chunk_title = f'{title} [{i + 1}/{len(chunks)}]' if len(chunks) > 1 else title
+        requests.append({
+            'text': chunk,
+            'title': chunk_title,
+            'label': 'text',
+            'metadata': {
+                'wiki_path': rel_path,
+                'client': client,
+                'confidence': confidence,
+                'chunk_index': str(i),
+                'chunk_total': str(len(chunks)),
+                'sources': json.dumps(sources) if sources else '[]',
+            },
+            'tags': tags,
+        })
+    return requests
+
+
+def _put_memvid_frames_batch(archive, requests: list[dict], embeddings=None, identity=None) -> None:
+    """Write Memvid frames in one batch, retrying without embeddings on embedding failures."""
+    global _CUSTOM_EMBEDDING_FALLBACK_WARNED
+    try:
+        if embeddings is not None:
+            archive.put_many(
+                requests,
+                embeddings=embeddings,
+                embedding_identity=identity,
+                opts={'enable_embedding': False},
+            )
+        else:
+            archive.put_many(requests)
+    except Exception as exc:
+        if embeddings is None or not _is_memvid_embedding_failure(exc):
+            raise
+        if not _CUSTOM_EMBEDDING_FALLBACK_WARNED:
+            print(
+                '[bridge] Memvid rejected supplied embeddings; storing frames without embeddings.',
+                file=sys.stderr,
+            )
+            _CUSTOM_EMBEDDING_FALLBACK_WARNED = True
+        archive.put_many(requests, opts={'enable_embedding': False})
 
 from bridge_config import (
     BASE_DIR,
@@ -340,6 +745,41 @@ def sync_page_to_memvid(wiki_page_path: str, client_slug: Optional[str] = None) 
 
     def _write_frames(master, client_archive=None):
         nonlocal frames_added
+        requests = _build_memvid_requests(
+            chunks,
+            title=title,
+            rel_path=rel_path,
+            client=client,
+            confidence=confidence,
+            sources=sources,
+            tags=tags,
+        )
+
+        if _embedding_provider() and hasattr(master, 'put_many'):
+            embeddings = None
+            identity = None
+            try:
+                embeddings, identity = _fetch_embeddings(chunks)
+            except Exception as exc:
+                print(
+                    f'[bridge] embedding request failed; '
+                    f'storing frames without embeddings: {exc}',
+                    file=sys.stderr,
+                )
+            _put_memvid_frames_batch(master, requests, embeddings=embeddings, identity=identity)
+            if client_archive:
+                _put_memvid_frames_batch(
+                    client_archive,
+                    requests,
+                    embeddings=embeddings,
+                    identity=identity,
+                )
+            frames_added += len(requests)
+            master.commit()
+            if client_archive:
+                client_archive.commit()
+            return
+
         for i, chunk in enumerate(chunks):
             metadata = {
                 'wiki_path': rel_path,
@@ -350,14 +790,16 @@ def sync_page_to_memvid(wiki_page_path: str, client_slug: Optional[str] = None) 
                 'sources': json.dumps(sources) if sources else '[]',
             }
             chunk_title = f'{title} [{i + 1}/{len(chunks)}]' if len(chunks) > 1 else title
-            master.put(
+            _put_memvid_frame(
+                master,
                 text=chunk,
                 title=chunk_title,
                 metadata=metadata,
                 tags=tags,
             )
             if client_archive:
-                client_archive.put(
+                _put_memvid_frame(
+                    client_archive,
                     text=chunk,
                     title=chunk_title,
                     metadata=metadata,
@@ -508,8 +950,20 @@ def dual_search(query: str, k: int = 10) -> list[dict]:
 
     try:
         safe_query = _sanitize_memvid_query(query)
+        find_kwargs = {'k': k}
+        if _embedding_provider():
+            try:
+                query_embedding, identity = _fetch_query_embedding(safe_query)
+                find_kwargs['query_embedding'] = query_embedding
+                find_kwargs['query_embedding_model'] = identity.get('model')
+            except Exception as exc:
+                print(
+                    f'[bridge] query embedding request failed; using lexical Memvid search: {exc}',
+                    file=sys.stderr,
+                )
+                find_kwargs['mode'] = 'lex'
         with _memvid_locked(MASTER_MV2, mode='open') as master:
-            mv_result = master.find(safe_query, k=k)
+            mv_result = master.find(safe_query, **find_kwargs)
         mv_hits = mv_result.get('hits', []) if isinstance(mv_result, dict) else mv_result.hits
 
         for hit in mv_hits:
@@ -668,7 +1122,7 @@ def check_drift() -> dict:
         with _memvid_locked(MASTER_MV2, mode='open') as master:
             mv_stats = master.stats()
             frame_count = mv_stats['frame_count'] if isinstance(mv_stats, dict) else mv_stats.frame_count
-            probe_result = master.find('wiki_path', k=500, snippet_chars=2000)
+            probe_result = master.find('wiki_path', k=500, snippet_chars=2000, mode='lex')
 
         # Search specifically for 'wiki_path' metadata key to collect all synced paths.
         # Use large snippet_chars so the metadata block isn't truncated mid-path.
@@ -933,7 +1387,7 @@ def get_stats() -> dict:
 
             # Latency test
             t0 = time.time()
-            master.find('test', k=1)
+            master.find('test', k=1, mode='lex')
             search_latency_ms = round((time.time() - t0) * 1000, 1)
 
             # Per-client archive sizes
@@ -993,7 +1447,10 @@ def get_stats() -> dict:
     try:
         drift = check_drift()
         summary = drift.get('summary', {})
-        drift_synced = f"{summary.get('sync_pct', 0)}% ({summary.get('synced', 0)}/{summary.get('total_wiki_pages', 0)} pages)"
+        if isinstance(summary, dict):
+            drift_synced = f"{summary.get('sync_pct', 0)}% ({summary.get('synced', 0)}/{summary.get('total_wiki_pages', 0)} pages)"
+        else:
+            drift_synced = str(summary)
     except Exception as e:
         drift_synced = f'unavailable ({e})'
 
@@ -1529,6 +1986,9 @@ def _print_drift_report(report: dict) -> None:
         return
     s = report['summary']
     print('Drift report:')
+    if isinstance(s, str):
+        print(f'  {s}')
+        return
     print(f'  Wiki pages total:      {s["total_wiki_pages"]}')
     print(f'  Synced to memvid:      {s["synced"]} ({s["sync_pct"]}%)')
     print(f'  Missing from memvid:   {s["missing_from_memvid"]}')

@@ -1,6 +1,7 @@
 *.mv2
 *.mv2.lock
 *.lock
+!flake.lock
 __pycache__/
 *.pyc
 .DS_Store
